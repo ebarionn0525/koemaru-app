@@ -26,8 +26,26 @@ $csrf = $_SESSION['csrf'];
 function e(string $s): string { return htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
 function reply(array $v, int $status=200): void { http_response_code($status); header('Content-Type: application/json; charset=utf-8'); echo json_encode($v, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE); exit; }
 function err(string $s, int $status=400): void { reply(['ok'=>false,'error'=>$s], $status); }
-function dataFile(): string { global $privateDir; return $privateDir . '/feedback.json'; }
-function transact(callable $fn) { $f=@fopen(dataFile(), 'c+'); if (!$f) throw new RuntimeException('保存先を開けません。privateフォルダの書き込み権限を確認してください。'); @chmod(dataFile(), 0600); try { if (!flock($f, LOCK_EX)) throw new RuntimeException('保存先をロックできません。'); rewind($f); $raw=stream_get_contents($f); $items=($raw === '' || $raw === false) ? [] : json_decode($raw,true); if (!is_array($items)) throw new RuntimeException('保存データを読み取れません。'); $out=$fn($items); if (!empty($out['write'])) { $json=json_encode($items, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE); if ($json === false) throw new RuntimeException('データを保存できません。'); rewind($f); if (!ftruncate($f,0) || fwrite($f,$json) === false || !fflush($f)) throw new RuntimeException('データを書き込めません。'); } flock($f,LOCK_UN); return $out['result'] ?? null; } finally { fclose($f); } }
+// データベース情報はWeb公開フォルダの外のconfig.phpから読み取る。
+function dbConnection(array $config): PDO {
+  foreach (['db_host', 'db_name', 'db_user', 'db_password'] as $key) {
+    if (!isset($config[$key]) || !is_string($config[$key]) || trim($config[$key]) === '') {
+      throw new RuntimeException('データベースの設定がありません。config.phpを確認してください。');
+    }
+  }
+  if (str_contains($config['db_host'], ';') || str_contains($config['db_name'], ';')) {
+    throw new RuntimeException('データベースの設定を確認してください。');
+  }
+  if (!extension_loaded('pdo_mysql')) {
+    throw new RuntimeException('PHPのpdo_mysqlが利用できません。サーバーの設定を確認してください。');
+  }
+  $dsn = 'mysql:host=' . $config['db_host'] . ';dbname=' . $config['db_name'] . ';charset=utf8mb4';
+  return new PDO($dsn, $config['db_user'], $config['db_password'], [
+    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    PDO::ATTR_EMULATE_PREPARES => false,
+  ]);
+}
 function aiText(array $messages, bool $summary, array $config): string {
   $key=trim((string)($config['openai_api_key'] ?? ''));
   if ($key === '') { if ($summary) { $parts=[]; foreach ($messages as $m) if ($m['role']==='user') $parts[]=$m['content']; return implode("\n",$parts); } return '話してくれてありがとう！ どんなときにそう感じたか、もう少し聞いてもいい？（画面確認モード：AIには接続していません）'; }
@@ -63,23 +81,54 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
       $_SESSION['ai_times'][]=$now; $out=aiText($messages,$action==='summary',$config); reply(['ok'=>true,'text'=>$out,'demo'=>trim((string)($config['openai_api_key']??''))==='']);
     }
     if ($action==='save') {
-      $text=trim((string)($input['text']??'')); if ($text==='' || strlen($text)>6000) err('要望は空欄にせず、短くまとめてください。');
-      $token=bin2hex(random_bytes(32)); $item=['token'=>$token,'text'=>$text,'status'=>'受付','comment'=>'','created_at'=>date('c'),'updated_at'=>date('c')];
-      transact(function (&$items) use ($item) { $items[]=$item; return ['write'=>true]; }); reply(['ok'=>true,'token'=>$token]);
+      $text=trim((string)($input['text']??''));
+      if ($text==='' || strlen($text)>6000) err('要望は空欄にせず、短くまとめてください。');
+      $token=bin2hex(random_bytes(32));
+      $now=date('c');
+      $db=dbConnection($config);
+      $stmt=$db->prepare('INSERT INTO koemaru_feedback (token, text, status, comment, created_at, updated_at) VALUES (:token, :text, :status, :comment, :created_at, :updated_at)');
+      $stmt->execute(['token'=>$token, 'text'=>$text, 'status'=>'受付', 'comment'=>'', 'created_at'=>$now, 'updated_at'=>$now]);
+      reply(['ok'=>true,'token'=>$token]);
     }
     if ($action==='ticket') {
-      $token=(string)($input['token']??''); if (!preg_match('/\A[a-f0-9]{64}\z/',$token)) err('確認用リンクが正しくありません。',404);
-      $found=transact(function (&$items) use ($token) { foreach($items as $item) if (hash_equals((string)($item['token']??''),$token)) return ['result'=>$item]; return ['result'=>null]; });
-      if (!$found) err('この声は見つかりませんでした。',404); unset($found['token']); reply(['ok'=>true,'item'=>$found]);
+      $token=(string)($input['token']??'');
+      if (!preg_match('/\A[a-f0-9]{64}\z/',$token)) err('確認用リンクが正しくありません。',404);
+      $db=dbConnection($config);
+      $stmt=$db->prepare('SELECT text, status, comment, created_at, updated_at FROM koemaru_feedback WHERE token = :token LIMIT 1');
+      $stmt->execute(['token'=>$token]);
+      $found=$stmt->fetch();
+      if (!$found) err('この声は見つかりませんでした。',404);
+      reply(['ok'=>true,'item'=>$found]);
     }
     if ($action==='admin_login') {
       $now=time(); $_SESSION['admin_attempts']=array_values(array_filter($_SESSION['admin_attempts'] ?? [],fn($t)=>$t>$now-600)); if(count($_SESSION['admin_attempts'])>=8) err('しばらく待ってからお試しください。',429);
       if (!hash_equals((string)$config['admin_password'],(string)($input['password']??''))) { $_SESSION['admin_attempts'][]=$now; err('管理者パスワードが違います。',403); } session_regenerate_id(true); $_SESSION['admin']=true; $_SESSION['admin_attempts']=[]; reply(['ok'=>true]);
     }
-    if ($action==='admin_list') { if(empty($_SESSION['admin'])) err('管理者ログインが必要です。',403); $items=transact(fn(&$items)=>['result'=>array_reverse($items)]); reply(['ok'=>true,'items'=>$items]); }
-    if ($action==='admin_update') { if(empty($_SESSION['admin'])) err('管理者ログインが必要です。',403); $token=(string)($input['token']??''); $status=(string)($input['status']??''); $comment=trim((string)($input['comment']??'')); if (!preg_match('/\A[a-f0-9]{64}\z/',$token) || !in_array($status,['受付','検討中','対応予定','改善済み'],true) || strlen($comment)>3000) err('入力内容を確認してください。'); $ok=transact(function (&$items) use ($token,$status,$comment) { foreach ($items as &$item) if (hash_equals((string)($item['token']??''),$token)) { $item['status']=$status; $item['comment']=$comment; $item['updated_at']=date('c'); return ['write'=>true,'result'=>true]; } return ['result'=>false]; }); if (!$ok) err('対象が見つかりません。',404); reply(['ok'=>true]); }
+    if ($action==='admin_list') {
+      if(empty($_SESSION['admin'])) err('管理者ログインが必要です。',403);
+      $db=dbConnection($config);
+      $items=$db->query('SELECT token, text, status, comment, created_at, updated_at FROM koemaru_feedback ORDER BY id DESC')->fetchAll();
+      reply(['ok'=>true,'items'=>$items]);
+    }
+    if ($action==='admin_update') {
+      if(empty($_SESSION['admin'])) err('管理者ログインが必要です。',403);
+      $token=(string)($input['token']??'');
+      $status=(string)($input['status']??'');
+      $comment=trim((string)($input['comment']??''));
+      if (!preg_match('/\A[a-f0-9]{64}\z/',$token) || !in_array($status,['受付','検討中','対応予定','改善済み'],true) || strlen($comment)>3000) err('入力内容を確認してください。');
+      $db=dbConnection($config);
+      $stmt=$db->prepare('UPDATE koemaru_feedback SET status = :status, comment = :comment, updated_at = :updated_at WHERE token = :token');
+      $stmt->execute(['status'=>$status, 'comment'=>$comment, 'updated_at'=>date('c'), 'token'=>$token]);
+      if ($stmt->rowCount()===0) {
+        // 内容が同じ更新でも、対象が存在するなら成功として扱う。
+        $check=$db->prepare('SELECT 1 FROM koemaru_feedback WHERE token = :token LIMIT 1');
+        $check->execute(['token'=>$token]);
+        if (!$check->fetchColumn()) err('対象が見つかりません。',404);
+      }
+      reply(['ok'=>true]);
+    }
     err('不明な操作です。',404);
-  } catch (RuntimeException $ex) { error_log('koemaru: '.$ex->getMessage()); err($ex->getMessage(),500); } catch (Throwable $ex) { error_log('koemaru: '.$ex->getMessage()); err('処理できませんでした。設定や保存先を確認してください。',500); }
+  } catch (PDOException $ex) { error_log('koemaru: database operation failed'); err('データベースの処理に失敗しました。接続設定とテーブルを確認してください。',500); } catch (RuntimeException $ex) { error_log('koemaru: '.$ex->getMessage()); err($ex->getMessage(),500); } catch (Throwable $ex) { error_log('koemaru: '.$ex->getMessage()); err('処理できませんでした。設定や保存先を確認してください。',500); }
 }
 $authorized=!empty($_SESSION['authorized']);
 ?>
